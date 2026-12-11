@@ -1,11 +1,15 @@
 """A small agent that gains abilities from the folders in skills/. Add skills, not code."""
 import json
 import os
+import platform
 import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 SKILLS, WORK = ROOT / "skills", ROOT / "workspace"
+URL = "http://localhost:11434/v1"  # Ollama on this laptop
+MODEL = os.environ.get("AGENT_MODEL", "qwen3.5:4b")
 
 
 def find_skills():
@@ -44,11 +48,15 @@ def write_file(path, content):
     return "saved"
 
 
-def run_command(command):
-    if input(f"\nRun this command? {command}\n[y/N] ").lower() != "y":
+def run_command(command, stdin=""):
+    shown = f"{command}\n(input: {stdin!r})" if stdin else command
+    if input(f"\nRun this command? {shown}\n[y/N] ").lower() != "y":
         return "the user refused"
-    r = subprocess.run(command, shell=True, cwd=WORK, capture_output=True, text=True, timeout=60)
-    return f"exit {r.returncode}\n{r.stdout}{r.stderr}"[-4000:]
+    r = subprocess.run(command, shell=True, cwd=WORK, capture_output=True, text=True, timeout=60,
+                       input=stdin)
+    out = f"exit {r.returncode}\n{r.stdout}{r.stderr}"[-4000:]
+    print(out)
+    return out
 
 
 TOOLS = {f.__name__: f for f in (load_skill, read_file, write_file, run_command)}
@@ -67,17 +75,20 @@ SCHEMAS = [
     schema("write_file", "Write a file in the workspace", "path", "content"),
     schema("run_command", "Run a shell command in the workspace", "command"),
 ]
+SCHEMAS[-1]["function"]["parameters"]["properties"]["stdin"] = {
+    "type": "string", "description": "Text to give the program as keyboard input. Use this, not echo."}
 
 
 def system_prompt():
     listing = "\n".join(f"- {n}: {d}" for n, (d, _) in find_skills().items())
-    return ("You are a helpful agent. When a task matches a skill, load it first and follow it.\n"
+    return (f"You are a helpful agent on {platform.system()}. When a task matches a skill, load it first and follow it.\n"
             f"Skills:\n{listing}")
 
 
 def run(client, model, messages, max_steps=15):
     for _ in range(max_steps):
-        reply = client.chat.completions.create(model=model, messages=messages, tools=SCHEMAS)
+        reply = client.chat.completions.create(model=model, messages=messages, tools=SCHEMAS,
+                                               reasoning_effort="none")  # no thinking: faster
         msg = reply.choices[0].message
         messages.append(msg.model_dump(exclude_none=True))
         if not msg.tool_calls:
@@ -94,17 +105,21 @@ def run(client, model, messages, max_steps=15):
 
 
 def main():
-    from openai import OpenAI
-    model = os.environ.get("AGENT_MODEL")
-    if not model:
-        raise SystemExit("Set AGENT_MODEL to the model name you want to use.")
+    from openai import OpenAI  # only the client library: requests go to Ollama, not OpenAI
     WORK.mkdir(exist_ok=True)
-    client = OpenAI()  # reads OPENAI_API_KEY, and OPENAI_BASE_URL if set
+    client = OpenAI(base_url=URL, api_key="ollama")  # a placeholder, Ollama ignores it
     messages = [{"role": "system", "content": system_prompt()}]
-    print("Skills:", ", ".join(find_skills()) or "none")
-    while (task := input("\nyou> ").strip()) not in ("exit", "quit"):
+    print("Model:", MODEL, "| Skills:", ", ".join(find_skills()) or "none")
+    first = " ".join(sys.argv[1:])  # optional first task from the command line
+    while True:
+        task = first or input("\nyou> ").strip()
+        if first:
+            print("\nyou>", first)
+            first = ""
+        if task in ("exit", "quit"):
+            break
         messages.append({"role": "user", "content": task})
-        print(run(client, model, messages))
+        print(run(client, MODEL, messages))
 
 
 if __name__ == "__main__":
